@@ -87,6 +87,13 @@ export async function failCharge(svc: SupabaseClient, reference: string, reason:
   return { ok: false, reason };
 }
 
+/** The payment_type paystack-init puts in Paystack metadata for this payment row. */
+function expectedPaymentType(payment: PaymentRow): string | null {
+  if (payment.kind === 'subscription') return 'subscription';
+  if (payment.kind === 'purchase') return typeof payment.metadata?.product === 'string' ? (payment.metadata.product as string) : null;
+  return null;
+}
+
 /**
  * Applies a successful charge that paystack-init created. Validates amount,
  * currency and metadata against the pending payment row — the charge must
@@ -106,6 +113,11 @@ export async function fulfillCharge(svc: SupabaseClient, tx: PaystackTransaction
   }
   if (meta.user_id !== payment.user_id || meta.type !== payment.kind || meta.payment_id !== payment.id) {
     return failCharge(svc, tx.reference, 'metadata_mismatch');
+  }
+  // payment_type (newer checkouts): 'cv_download' / 'essay_review' are one-time purchases and
+  // never create or extend a subscription; 'subscription' is Pro. It must agree with our row.
+  if (meta.payment_type !== undefined && meta.payment_type !== expectedPaymentType(payment)) {
+    return failCharge(svc, tx.reference, 'payment_type_mismatch');
   }
 
   const { data: profile } = await svc.from('profiles').select('id').eq('id', payment.user_id).maybeSingle();

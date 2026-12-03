@@ -36,10 +36,24 @@ function nextFor(r: VerifyResponse) {
   return NEXT.purchase;
 }
 
+/** Where "Try again" goes after a failed or cancelled payment: back to what was being bought. */
+export function retryTarget(r: Pick<VerifyResponse, 'kind' | 'metadata'>): string {
+  if (r.kind === 'purchase') {
+    if (r.metadata?.product === 'essay_review') return '/counsellor';
+    if (r.metadata?.product === 'cv_download') {
+      return typeof r.metadata?.cv_id === 'string' ? `/cv-builder?cv=${encodeURIComponent(r.metadata.cv_id)}` : '/cv-builder';
+    }
+    return '/profile';
+  }
+  return r.kind === 'subscription' ? '/paywall' : r.kind === 'application' ? '/apply-university' : '/mentors';
+}
+
 /** Paystack returns here (?ref= / ?reference=). We poll paystack-verify until the charge settles. */
 export default function Checkout() {
   const [params] = useSearchParams();
   const reference = params.get('ref') ?? params.get('reference') ?? params.get('trxref');
+  // Set by paystack-init's cancel_action: the student pressed "Cancel payment" on Paystack.
+  const cancelledOnPaystack = params.get('cancelled') === '1';
   const { refresh } = usePlan();
   const [result, setResult] = useState<VerifyResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -64,10 +78,13 @@ export default function Checkout() {
     if (!reference) return;
     let timer: number | undefined;
     let cancelled = false;
+    const wasCancelled = cancelledOnPaystack;
     const loop = async () => {
       const status = await check();
       polls.current += 1;
       if (cancelled) return;
+      // Cancelled on Paystack: one server-side check is enough. Still pending = nothing was paid.
+      if (wasCancelled && status === 'pending') return;
       if (status === 'pending' || status === 'error') {
         if (polls.current >= MAX_POLLS) setTimedOut(true);
         else timer = window.setTimeout(loop, POLL_MS);
@@ -78,7 +95,7 @@ export default function Checkout() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [reference, check]);
+  }, [reference, check, cancelledOnPaystack]);
 
   if (!reference) {
     return (
@@ -134,7 +151,20 @@ export default function Checkout() {
           <CircleX className="checkout__icon" data-tone="fail" aria-hidden="true" />
           <h1>Payment didn't go through</h1>
           <p>{result.failure_reason?.includes('refund_required') ? 'That slot was taken by someone else while you paid. The Afriversity team will refund you in full.' : `Paystack said: ${result.failure_reason ?? 'the charge was declined'}. You weren't charged.`}</p>
-          <ButtonLink to={result.kind === 'subscription' ? '/paywall' : result.kind === 'application' ? '/apply-university' : '/mentors'}>Try again</ButtonLink>
+          <ButtonLink to={retryTarget(result)}>Try again</ButtonLink>
+        </div>
+      </PageTransition>
+    );
+  }
+
+  if (cancelledOnPaystack && result?.status === 'pending') {
+    return (
+      <PageTransition bare label="Payment cancelled">
+        <div className="container checkout" role="status">
+          <CircleX className="checkout__icon" data-tone="fail" aria-hidden="true" />
+          <h1>Payment cancelled</h1>
+          <p>You cancelled on Paystack, so nothing was charged. You can try again whenever you’re ready.</p>
+          <ButtonLink to={retryTarget(result)}>Try again</ButtonLink>
         </div>
       </PageTransition>
     );

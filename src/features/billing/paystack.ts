@@ -31,12 +31,24 @@ export function redirectToCheckout({ authorizationUrl }: { authorizationUrl: str
   window.location.href = authorizationUrl;
 }
 
+/** What is being paid for, as paystack-init records it: Pro, a CV download or a VIP essay review. */
+export type PaymentType = 'subscription' | 'cv_download' | 'essay_review';
+
+export function paymentTypeFor(req: CheckoutRequest): { payment_type: PaymentType } | Record<string, never> {
+  if (req.type === 'subscription') return { payment_type: 'subscription' };
+  if (req.type === 'purchase') return { payment_type: req.product };
+  return {};
+}
+
+/** Shown when a one-time checkout could not be opened. Nothing reached Paystack. */
+export const CHECKOUT_NOT_STARTED = 'We couldn’t start checkout, so nothing was charged. Please try again in a few minutes.';
+
 export async function startCheckout(req: CheckoutRequest, guard: CheckoutGuard = {}): Promise<void> {
   const { expectedCents, requireServerAmount } = guard;
   if (expectedCents !== undefined && (!Number.isSafeInteger(expectedCents) || expectedCents <= 0)) {
     throw new Error('Price error: amounts must be whole pesewas. Nothing was charged.');
   }
-  const body = expectedCents === undefined ? req : { ...req, expected_amount_cents: expectedCents };
+  const body = { ...req, ...paymentTypeFor(req), ...(expectedCents === undefined ? {} : { expected_amount_cents: expectedCents }) };
   let res: InitResponse;
   try {
     res = await invokeFunction<InitResponse>('paystack-init', body);
@@ -45,7 +57,13 @@ export async function startCheckout(req: CheckoutRequest, guard: CheckoutGuard =
     // "type: must be one of: subscription, application, mentor". Nothing was charged.
     if (e instanceof FunctionError && e.code === 'invalid_input' && e.body.field === 'type' && req.type === 'purchase') {
       console.error('paystack-init on the server is out of date: redeploy it (supabase functions deploy paystack-init).');
-      throw new FunctionError(e.status, 'purchase_unavailable', 'One-time payments are being switched on. Nothing was charged; please try again a little later, or choose Pro.', e.body);
+      throw new FunctionError(e.status, 'purchase_unavailable', CHECKOUT_NOT_STARTED, e.body);
+    }
+    // One-time purchases: say plainly that checkout never started (the server's reason is kept
+    // when it is specific, e.g. "This CV is already unlocked"). Never steer the student to Pro.
+    if (req.type === 'purchase' && e instanceof FunctionError && (e.code === 'network' || e.code === 'not_deployed' || e.status >= 500)) {
+      console.error('paystack-init failed for a one-time purchase:', e.code, e.message);
+      throw new FunctionError(e.status, e.code, CHECKOUT_NOT_STARTED, e.body);
     }
     throw e;
   }

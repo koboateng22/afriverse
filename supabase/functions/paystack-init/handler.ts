@@ -395,13 +395,40 @@ async function pricePurchase(svc: SupabaseClient, userId: string, body: Record<s
   };
 }
 
+/** The kinds of payment a caller can name with `payment_type`. */
+export const PAYMENT_TYPES = ['subscription', 'cv_download', 'essay_review'] as const;
+export type PaymentType = (typeof PAYMENT_TYPES)[number];
+
+/**
+ * Accepts `payment_type` ('subscription' | 'cv_download' | 'essay_review') as well as the
+ * original { type, product } shape. A conflicting pair is refused rather than guessed.
+ * Prices never come from the caller: subscription = Pro (GH₵ 35, promo codes applied),
+ * cv_download = GH₵ 10, essay_review = GH₵ 15, all from the database in pesewas.
+ */
+export function withPaymentType(body: Record<string, unknown>): Record<string, unknown> {
+  if (body.payment_type === undefined || body.payment_type === null) return body;
+  const pt = oneOf(body.payment_type, 'payment_type', PAYMENT_TYPES);
+  const mapped = pt === 'subscription' ? { type: 'subscription' } : { type: 'purchase', product: pt };
+  if ((body.type !== undefined && body.type !== mapped.type) || (body.product !== undefined && 'product' in mapped && body.product !== mapped.product)) {
+    throw new HttpError(400, 'invalid_input', `payment_type '${pt}' does not match type/product`, { field: 'payment_type' });
+  }
+  return { ...body, ...mapped };
+}
+
+/** The payment_type recorded in Paystack metadata (null for applications and mentor sessions). */
+function paymentTypeOf(priced: Priced): PaymentType | null {
+  if (priced.kind === 'subscription') return 'subscription';
+  if (priced.kind === 'purchase') return priced.extraMeta.product as PaymentType;
+  return null;
+}
+
 export const handler = handle(async (req) => {
   const svc = serviceClient();
   const caller = await requireUser(req, svc); // 401 on a missing/invalid JWT
   paystackSecret(); // 500 if PAYSTACK_SECRET_KEY is missing — before anything is written
   if (!isStudent(caller.role)) throw new HttpError(403, 'students_only', 'Only student accounts can make purchases');
 
-  const body = await readJson(req);
+  const body = withPaymentType(await readJson(req));
   const type = oneOf(body.type, 'type', ['subscription', 'application', 'mentor', 'purchase'] as const);
   const base = callbackBase(req);
 
@@ -462,6 +489,9 @@ export const handler = handle(async (req) => {
           payment_id: paymentId,
           related_id: priced.relatedId,
           ...priced.extraMeta,
+          ...(paymentTypeOf(priced) ? { payment_type: paymentTypeOf(priced) } : {}),
+          // Paystack's hosted page sends "Cancel payment" here instead of leaving the student stuck.
+          ...(priced.kind === 'purchase' ? { cancel_action: `${base}/checkout?ref=${encodeURIComponent(reference)}&cancelled=1` } : {}),
         },
       },
     });
